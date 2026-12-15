@@ -13,7 +13,7 @@ import {
 } from "../services/batches.ts";
 import { getRouterStatus, handleRouterReport, queueKick, tokenMatches } from "../services/routerlink.ts";
 import { getSettings, saveSettings } from "../services/settings.ts";
-import { dayWindow, drinkCounts, recentPrints, report, routerBacklog, saveDrinkCount, stock, usageByHour, usualByHour } from "../services/stats.ts";
+import { dayWindow, drinkCounts, lastPrint, nextSerials, recentPrints, report, routerBacklog, saveDrinkCount, stock, usageByHour, usualByHour } from "../services/stats.ts";
 import { addDays, businessDate, closingMs, isClosedWindow } from "../time.ts";
 import { html } from "./html.ts";
 import { appPage, type Flash } from "./layout.ts";
@@ -149,16 +149,15 @@ export function buildRoutes(ctx: Ctx) {
     const db = dbOf(res);
     const now = Date.now();
     const date = businessDate(now);
-    const [{ bars, shifts }, st, sync, recent, usual, backlog, prints, settings] = await Promise.all([
-      usageByHour(db, date), stock(db, date, now), getRouterStatus(db, now),
-      recentActivity(db, 40, ["first_login", "expired", "void", "disconnect", "batch_created", "batch_printed", "issued"]),
-      usualByHour(db, date), routerBacklog(db, date, now), recentPrints(db, now), getSettings(db),
-    ]);
     const [from] = dayWindow(date);
-    const activity = recent.filter((a) => a.at >= from).slice(0, 10);
+    const [{ bars, shifts }, st, sync, activity, usual, last, settings] = await Promise.all([
+      usageByHour(db, date), stock(db, date, now), getRouterStatus(db, now),
+      recentActivity(db, 10, ["first_login", "expired", "void", "disconnect", "batch_created", "batch_printed", "issued"], from),
+      usualByHour(db, date, now), lastPrint(db), getSettings(db),
+    ]);
     res.send(appPage({
-      title: "Today", staff: me(res), active: "today", refreshSeconds: 30,
-      main: todayMain({ now, date, stock: st, bars, usual, shifts, backlog, lastPrint: prints[0] ?? null, activity, sync, settings, isAdmin: me(res).role === "admin" }),
+      title: "Today", staff: me(res), active: "today", refreshSeconds: 60,
+      main: todayMain({ now, date, stock: st, bars, usual, shifts, backlog: routerBacklog(st), lastPrint: last ?? null, activity, sync, settings, isAdmin: me(res).role === "admin" }),
     }).value);
   });
 
@@ -176,7 +175,7 @@ export function buildRoutes(ctx: Ctx) {
     }
     const [pool, sync] = await Promise.all([poolStatus(db, now), getRouterStatus(db, now)]);
     res.send(appPage({
-      title: "Give Wi‑Fi", staff: me(res), active: "give", refreshSeconds: shown ? undefined : 30,
+      title: "Give Wi‑Fi", staff: me(res), active: "give", refreshSeconds: shown ? undefined : 60,
       main: await giveMain({ now, pool, sync, shown, wifiName: cfg.wifiName, qrBase: cfg.qrLoginUrl, closed: isClosedWindow(now), flash: readFlash(req) }),
     }).value);
   });
@@ -197,11 +196,9 @@ export function buildRoutes(ctx: Ctx) {
     const db = dbOf(res);
     const now = Date.now();
     const date = businessDate(now);
-    const [settings, prints, st, sync, maxes] = await Promise.all([
-      getSettings(db), recentPrints(db, now), stock(db, date, now), getRouterStatus(db, now),
-      db.all<{ type: "S" | "G"; m: number }>("SELECT type, MAX(serial) AS m FROM codes GROUP BY type"),
+    const [settings, prints, st, sync, next] = await Promise.all([
+      getSettings(db), recentPrints(db, now), stock(db, date, now), getRouterStatus(db, now), nextSerials(db),
     ]);
-    const next = { S: (maxes.find((x) => x.type === "S")?.m ?? 0) + 1, G: (maxes.find((x) => x.type === "G")?.m ?? 0) + 1 };
     res.send(appPage({
       title: "Print slips", staff: me(res), active: "print",
       refreshSeconds: prints.some((b) => b.state === "pending") ? 8 : undefined,
@@ -331,7 +328,7 @@ export function buildRoutes(ctx: Ctx) {
       return { ...a, serial: c ? serialLabel(c.type, c.serial) : "", type: (a.user[0] as CodeType), endsAt: c?.ends_at && c.first_login_at ? Math.min(c.ends_at, closingMs(businessDate(c.first_login_at))) : null };
     });
     res.send(appPage({
-      title: "Look up", staff: me(res), active: "lookup", refreshSeconds: q ? undefined : 30,
+      title: "Look up", staff: me(res), active: "lookup", refreshSeconds: q ? undefined : 60,
       main: lookupMain({
         now, q, today, result, notFound: !!q && !result,
         devices: result ? sync.active.filter((a) => a.user === result!.code) : [],

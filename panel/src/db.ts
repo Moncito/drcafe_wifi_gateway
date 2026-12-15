@@ -142,6 +142,32 @@ async function migrate(client: Client) {
   if (!c.has("issued_by")) await client.execute("ALTER TABLE codes ADD COLUMN issued_by INTEGER");
   if (!(await cols("batches")).has("pool")) await client.execute("ALTER TABLE batches ADD COLUMN pool INTEGER NOT NULL DEFAULT 0");
   await client.execute("CREATE INDEX IF NOT EXISTS codes_live ON codes(status, valid_until)");
+
+  // 2026-12-15: Turso's free plan counts every row a query looks at. The hot paths
+  // (router check-in every 20 s, the Today page) must never scan the whole codes table,
+  // so each of their questions has its own small index, and codes carry a pool flag.
+  if (!c.has("pool")) {
+    await client.execute("ALTER TABLE codes ADD COLUMN pool INTEGER NOT NULL DEFAULT 0");
+    await client.execute("UPDATE codes SET pool = 1 WHERE batch_id IN (SELECT id FROM batches WHERE pool = 1)");
+  }
+  const rs = await cols("router_state");
+  // hash of the last report, a work counter (gen) bumped whenever the router has new work,
+  // and when the last full pass and daily cleanup ran: lets a quiet check-in skip the work
+  for (const [col, def] of [["hash", "TEXT"], ["gen", "INTEGER NOT NULL DEFAULT 0"], ["done_gen", "INTEGER NOT NULL DEFAULT -1"],
+    ["full_at", "INTEGER NOT NULL DEFAULT 0"], ["cleanup_at", "INTEGER NOT NULL DEFAULT 0"]] as const) {
+    if (!rs.has(col)) await client.execute(`ALTER TABLE router_state ADD COLUMN ${col} ${def}`);
+  }
+  await client.executeMultiple(`
+    CREATE INDEX IF NOT EXISTS codes_onrouter ON codes(on_router) WHERE on_router = 1;
+    CREATE INDEX IF NOT EXISTS codes_stock ON codes(type, valid_until) WHERE status = 'unused' AND pool = 0;
+    CREATE INDEX IF NOT EXISTS codes_pool_free ON codes(type, on_router) WHERE status = 'unused' AND pool = 1 AND issued_at IS NULL;
+    CREATE INDEX IF NOT EXISTS codes_first_login ON codes(first_login_at) WHERE first_login_at IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS codes_issued ON codes(issued_at) WHERE issued_at IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS codes_lapsed ON codes(expired_at) WHERE status = 'expired' AND first_login_at IS NULL;
+    CREATE INDEX IF NOT EXISTS codes_serial ON codes(type, serial);
+    CREATE INDEX IF NOT EXISTS batches_pending ON batches(state) WHERE state = 'pending';
+    CREATE INDEX IF NOT EXISTS batches_recent ON batches(pool, id);
+  `);
   // Owner's choice (2026-11-14): slips printed on the day of the change, under the old
   // "that day only" rule, carry over for 30 days like new ones. Runs once.
   const done = await client.execute("SELECT 1 FROM settings WHERE key = 'migr_extend_20261114'");

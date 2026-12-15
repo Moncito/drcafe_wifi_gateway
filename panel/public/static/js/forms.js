@@ -15,6 +15,23 @@
     return e;
   };
 
+  // ---- auto refresh, only while the screen is visible ---------------------------------
+  // (every refresh reads the database; a page left open in a background tab or on a
+  // sleeping tablet must not keep reading)
+  const every = Number($('meta[name="drc-refresh"]')?.content) * 1000;
+  if (every > 0) {
+    let due = Date.now() + every;
+    setInterval(() => {
+      if (document.visibilityState !== "visible" || document.querySelector("dialog[open]")) return;
+      if (document.activeElement && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName)) return; // typing
+      if (Date.now() >= due) location.reload();
+    }, 1000);
+    // back on screen after a while: refresh soon, not instantly
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") due = Math.max(due, Date.now() + 2000);
+    });
+  }
+
   // ---- toasts ----------------------------------------------------------------
   const stack = el("div", { class: "toasts", "aria-live": "polite" });
   document.body.append(stack);

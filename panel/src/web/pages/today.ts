@@ -2,7 +2,7 @@ import { serialLabel, type CodeType } from "../../codes.ts";
 import type { AuditRow } from "../../services/audit.ts";
 import { validDate } from "../../services/batches.ts";
 import type { Settings } from "../../services/settings.ts";
-import type { HourBar, PrintRow, ShiftCounts, Stock } from "../../services/stats.ts";
+import type { HourBar, ShiftCounts, Stock } from "../../services/stats.ts";
 import type { RouterStatus } from "../../services/routerlink.ts";
 import { closingMs, formatClock, formatDateLong, formatDateShort, shiftOf } from "../../time.ts";
 import { html, raw, type Safe } from "../html.ts";
@@ -17,7 +17,7 @@ export interface TodayData {
   shifts: ShiftCounts;
   /** printed slips the router has, out of all unused valid ones */
   backlog: { total: number; onRouter: number };
-  lastPrint: PrintRow | null;
+  lastPrint: { created_at: number; created_by: string | null } | null;
   settings: Settings;
   activity: AuditRow[];
   sync: RouterStatus;

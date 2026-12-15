@@ -27,7 +27,7 @@ export function doc(title: string, body: Safe, opts: { refreshSeconds?: number; 
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-${opts.refreshSeconds ? html`<meta http-equiv="refresh" content="${opts.refreshSeconds}">` : ""}
+${opts.refreshSeconds ? html`<meta name="drc-refresh" content="${opts.refreshSeconds}"><noscript><meta http-equiv="refresh" content="${opts.refreshSeconds}"></noscript>` : ""}
 <title>${title} · Don Robert Café Wi‑Fi</title>
 <link rel="icon" href="/static/img/app-icon.png">
 <link rel="apple-touch-icon" href="/static/img/app-icon.png">

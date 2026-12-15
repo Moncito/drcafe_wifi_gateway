@@ -25,6 +25,8 @@ export interface Batch {
 }
 
 export interface CodeRow {
+  /** 1 = kept on the router for "Give Wi-Fi", never printed */
+  pool?: number;
   id: number;
   code: string;
   type: CodeType;
@@ -129,10 +131,11 @@ export async function createBatch(
       const list = [...picked];
       for (let i = 0; i < list.length; i += 100) {
         const chunk = list.slice(i, i + 100);
-        const args = chunk.flatMap((c, j) => [c, type, max + i + j + 1, date, batchId, dur, validUntil]);
-        await t.run(`INSERT INTO codes (code, type, serial, business_date, batch_id, dur_seconds, valid_until) VALUES ${chunk.map(() => "(?, ?, ?, ?, ?, ?, ?)").join(",")}`, ...args);
+        const args = chunk.flatMap((c, j) => [c, type, max + i + j + 1, date, batchId, dur, validUntil, opts.pool ? 1 : 0]);
+        await t.run(`INSERT INTO codes (code, type, serial, business_date, batch_id, dur_seconds, valid_until, pool) VALUES ${chunk.map(() => "(?, ?, ?, ?, ?, ?, ?, ?)").join(",")}`, ...args);
       }
     }
+    await routerHasWork(t);
     if (!opts.pool) await audit(t, "batch_created", { staffId: opts.staffId, detail: `#${batchId}: ${solo} solo + ${group} group`, at: now });
     return (await t.get<Batch>("SELECT * FROM batches WHERE id = ?", batchId))!;
   });
@@ -143,11 +146,19 @@ export async function createBatch(
 /** Codes kept ready on the router for "Give Wi-Fi". */
 export const POOL_TARGET = { S: 6, G: 3 } as const;
 
-/** Unissued pool codes per type, and how many of them the router already has. */
+/**
+ * Tell the router check-in there is new work (codes to add or delete, a device to kick),
+ * so it does a full pass instead of the quick "nothing changed" answer.
+ */
+export async function routerHasWork(db: DB) {
+  await db.run("UPDATE router_state SET gen = gen + 1 WHERE id = 1");
+}
+
+/** Unissued pool codes per type, and how many of them the router already has (index codes_pool_free). */
 export async function poolStatus(db: DB, now = Date.now()) {
   const rows = await db.all<{ type: CodeType; n: number; ready: number }>(`
-    SELECT c.type, COUNT(*) AS n, COALESCE(SUM(c.on_router), 0) AS ready FROM codes c JOIN batches b ON b.id = c.batch_id
-     WHERE b.pool = 1 AND c.status = 'unused' AND c.issued_at IS NULL AND c.valid_until > ? GROUP BY c.type`, now);
+    SELECT type, COUNT(*) AS n, COALESCE(SUM(on_router), 0) AS ready FROM codes
+     WHERE status = 'unused' AND pool = 1 AND issued_at IS NULL AND valid_until > ? GROUP BY type`, now);
   const get = (t: CodeType) => rows.find((r) => r.type === t) ?? { n: 0, ready: 0 };
   return { S: get("S"), G: get("G") };
 }
@@ -169,9 +180,9 @@ export async function issueCode(db: DB, type: CodeType, staffId: number, now = D
   const until = closingMs(businessDate(now));
   for (let tries = 0; tries < 3; tries++) {
     const c = await db.get<CodeRow>(`
-      SELECT c.* FROM codes c JOIN batches b ON b.id = c.batch_id
-       WHERE b.pool = 1 AND c.type = ? AND c.status = 'unused' AND c.issued_at IS NULL AND c.on_router = 1 AND c.valid_until > ?
-       ORDER BY c.id LIMIT 1`, type, now);
+      SELECT * FROM codes
+       WHERE status = 'unused' AND pool = 1 AND issued_at IS NULL AND type = ? AND on_router = 1 AND valid_until > ?
+       ORDER BY id LIMIT 1`, type, now);
     if (!c) {
       await ensurePool(db, now);
       throw new UserError("No code is ready on the router yet. Wait about 20 seconds and try again. If it keeps happening, check that the router is checking in.");
@@ -224,6 +235,7 @@ export async function voidCodes(db: DB, codes: CodeRow[], staffId: number, reaso
     await t.run(`UPDATE batches SET state = 'void'
                  WHERE state != 'void' AND id IN (${batchIds.map(() => "?").join(",")})
                    AND NOT EXISTS (SELECT 1 FROM codes c WHERE c.batch_id = batches.id AND c.status != 'void')`, ...batchIds);
+    await routerHasWork(t);
   });
   return { voided: targets.map((c) => c.code) };
 }

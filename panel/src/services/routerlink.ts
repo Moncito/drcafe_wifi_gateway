@@ -1,16 +1,30 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { parseRouterComment, routerComment } from "../codes.ts";
 import type { DB } from "../db.ts";
 import { formatCommands, parseReport, type RouterCommand } from "../router/protocol.ts";
 import type { RouterActive, RouterInfo } from "../router/types.ts";
 import { businessDate, closingMs, routerEpochToMs } from "../time.ts";
 import { audit } from "./audit.ts";
-import { ensurePool, type CodeRow } from "./batches.ts";
+import { ensurePool, routerHasWork, type CodeRow } from "./batches.ts";
 
 /** Router counts as connected if it reported within this time. */
 const FRESH_MS = 90_000;
 /** Max add commands per call, so the router script stays quick. */
 const MAX_ADDS = 150;
+/** A quiet router still gets a full pass this often (expiry at closing, slips reaching 30 days). */
+const FULL_EVERY_MS = 5 * 60_000;
+/** How long history is kept: reports need 30 days, lookups a bit more. */
+const KEEP_DAYS = 90;
+
+/**
+ * What in a report matters for the work: the codes the router has and their state.
+ * Devices online and uptimes change all the time and are only stored, so they are left out.
+ */
+function reportHash(rep: ReturnType<typeof parseReport>): string {
+  const h = createHash("sha1");
+  for (const u of [...rep.users].sort((a, b) => (a.name < b.name ? -1 : 1))) h.update(`${u.name}|${u.disabled ? 1 : 0}|${u.comment}\n`);
+  return h.digest("hex");
+}
 
 export interface RouterStatus {
   ok: boolean;
@@ -45,6 +59,7 @@ export async function getRouterStatus(db: DB, now = Date.now()): Promise<RouterS
 
 export async function queueKick(db: DB, code: string, mac: string, staffId: number, now = Date.now()) {
   await db.run("INSERT INTO router_jobs (kind, code, arg, created_at) VALUES ('kick', ?, ?, ?)", code, mac, now);
+  await routerHasWork(db);
   await audit(db, "disconnect", { staffId, code, at: now });
 }
 
@@ -60,16 +75,30 @@ export async function handleRouterReport(db: DB, profiles: { soloProfile: string
   const devices = new Map<string, number>();
   for (const a of rep.active) devices.set(a.user, (devices.get(a.user) ?? 0) + 1);
 
+  // ---- quick answer: nothing changed since the last full pass ------------------------
+  // Turso's free plan counts every row read. Most check-ins (every 20 s) change nothing:
+  // they only store the devices online (one row) and answer "ok".
+  const hash = reportHash(rep);
+  const state = await db.get<{ hash: string | null; gen: number; done_gen: number; full_at: number; cleanup_at: number }>(
+    "SELECT hash, gen, done_gen, full_at, cleanup_at FROM router_state WHERE id = 1");
+  if (state && state.hash === hash && state.gen === state.done_gen && now - state.full_at < FULL_EVERY_MS && now >= state.full_at) {
+    await db.run("UPDATE router_state SET reported_at = ?, info = ?, active = ? WHERE id = 1", now, JSON.stringify(rep.info), JSON.stringify(rep.active));
+    return "ok\n";
+  }
+  const gen = state?.gen ?? 0;
   await db.run(`INSERT INTO router_state (id, reported_at, info, active) VALUES (1, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET reported_at = excluded.reported_at, info = excluded.info, active = excluded.active`,
     now, JSON.stringify(rep.info), JSON.stringify(rep.active));
 
+  // ---- full pass ---------------------------------------------------------------------
   await ensurePool(db, now);
   // every code the router has, plus codes it should have: unused and still valid (they
   // carry over from day to day), or in use. Older days' advance batches wait for their day.
+  // Three indexed lookups (never a scan of the whole table), merged by id.
   const codes = await db.all<CodeRow>(`
-    SELECT * FROM codes WHERE on_router = 1 OR status = 'active'
-       OR (status = 'unused' AND valid_until > ? AND business_date <= ?)`, now, today);
+    SELECT * FROM codes WHERE on_router = 1
+    UNION SELECT * FROM codes WHERE status = 'active'
+    UNION SELECT * FROM codes WHERE status = 'unused' AND valid_until > ? AND business_date <= ?`, now, today);
 
   await db.tx(async (t) => {
     const setOn: number[] = [], setOff: number[] = [];
@@ -106,7 +135,7 @@ export async function handleRouterReport(db: DB, profiles: { soloProfile: string
         await t.run(`UPDATE codes SET on_router = ? WHERE id IN (${part.map(() => "?").join(",")})`, v, ...part);
       }
     }
-    // batches whose every code the router has confirmed become printable
+    // batches whose every code the router has confirmed become printable (index batches_pending)
     await t.run(`UPDATE batches SET state = 'on_router', pushed_at = ?, last_error = NULL
                  WHERE state = 'pending' AND business_date <= ?
                    AND NOT EXISTS (SELECT 1 FROM codes c WHERE c.batch_id = batches.id AND c.status = 'unused' AND c.on_router = 0)`, now, today);
@@ -155,6 +184,29 @@ export async function handleRouterReport(db: DB, profiles: { soloProfile: string
   if (kicks.length) {
     await db.run(`UPDATE router_jobs SET done_at = ?, sent_at = ?, sent_count = sent_count + 1 WHERE id IN (${kicks.map(() => "?").join(",")})`, now, now, ...kicks.map((k) => k.id));
   }
-  await db.run("DELETE FROM router_jobs WHERE created_at < ?", now - 7 * 86_400_000);
+  // this pass is done: quiet check-ins can answer quickly again until something changes.
+  // done_gen is the counter as read before the pass, so work queued meanwhile still counts.
+  // Codes added or deleted now show up in the next report as a changed hash.
+  await db.run("UPDATE router_state SET hash = ?, done_gen = ?, full_at = ? WHERE id = 1", cmds.length ? null : hash, gen, now);
+  if (!state || now - state.cleanup_at > 86_400_000) await cleanup(db, now);
   return formatCommands(cmds);
+}
+
+/**
+ * Once a day: forget history older than 90 days so the database stays small
+ * (and every query on it stays cheap). Unused slips that are still valid, codes in
+ * use and anything on the router are never touched.
+ */
+export async function cleanup(db: DB, now = Date.now()) {
+  const before = now - KEEP_DAYS * 86_400_000;
+  await db.tx(async (t) => {
+    await t.run(`DELETE FROM codes WHERE on_router = 0 AND status IN ('expired', 'void')
+                   AND COALESCE(expired_at, voided_at, 0) < ?`, before);
+    await t.run("DELETE FROM batches WHERE created_at < ? AND NOT EXISTS (SELECT 1 FROM codes c WHERE c.batch_id = batches.id)", before);
+    await t.run("DELETE FROM audit WHERE at < ?", before);
+    await t.run("DELETE FROM sessions WHERE expires_at < ?", now);
+    await t.run("DELETE FROM router_jobs WHERE created_at < ?", now - 7 * 86_400_000);
+    await t.run("DELETE FROM shift_drinks WHERE saved_at < ?", now - 400 * 86_400_000);
+    await t.run("UPDATE router_state SET cleanup_at = ? WHERE id = 1", now);
+  });
 }
